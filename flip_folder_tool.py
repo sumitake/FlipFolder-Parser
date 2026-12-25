@@ -34,6 +34,7 @@ import argparse
 import csv
 import hashlib
 import json
+import logging
 import os
 import re
 import sys
@@ -53,6 +54,7 @@ DEFAULT_DPI = 200
 # Color for performance cut box overlay (BGR: #FFD54F amber -> B=79, G=213, R=255)
 AMBER_BGR = (79, 213, 255)
 CACHE_FILENAME = ".flipfolder_cache.json"
+LOGGER = logging.getLogger(__name__)
 
 
 def sanitize_filename(name: str) -> str:
@@ -141,8 +143,9 @@ def save_cache(output_dir: str, cache_data: dict) -> None:
         with open(tmp_path, "w", encoding="utf-8") as f:
             json.dump(cache_data, f, indent=2)
         os.replace(tmp_path, cache_path)
-    except Exception:
-        pass
+    except (OSError, TypeError, ValueError) as exc:
+        # Extraction output remains usable even when optional cache persistence fails.
+        LOGGER.warning("Could not save extraction cache %s: %s", cache_path, exc)
 
 
 def is_chart_cached(output_dir: str, title: str, chart_hash: str, cache: dict) -> bool:
@@ -556,8 +559,9 @@ def _render_and_save_chart_worker(task: dict) -> dict:
     out_path = os.path.join(output_dir, out_filename)
     tmp_out_path = out_path + ".tmp"
 
+    opened_docs = {}
+    out_pdf = None
     try:
-        opened_docs = {}
         out_pdf = pymupdf.open()
         total_chart_pages = len(pages_to_extract)
 
@@ -634,16 +638,20 @@ def _render_and_save_chart_worker(task: dict) -> dict:
             "error": None
         }
     except Exception as e:
-        if os.path.exists(tmp_out_path):
-            try:
-                os.remove(tmp_out_path)
-            except OSError:
-                pass
-        for d in opened_docs.values():
-            try:
-                d.close()
-            except Exception:
-                pass
+        # Close documents before unlinking the temporary output (including on Windows).
+        # A cleanup failure must not replace the original render error.
+        documents = [out_pdf, *opened_docs.values()]
+        for document in documents:
+            if document is not None:
+                try:
+                    if not document.is_closed:
+                        document.close()
+                except Exception as cleanup_error:
+                    LOGGER.warning("Could not close a PDF after rendering %s: %s", title, cleanup_error)
+        try:
+            Path(tmp_out_path).unlink(missing_ok=True)
+        except OSError as cleanup_error:
+            LOGGER.warning("Could not remove temporary PDF %s: %s", tmp_out_path, cleanup_error)
         return {
             "title": title,
             "filename": out_filename,
@@ -709,6 +717,7 @@ def process_packet(pdf_path: str, manifest_path: str = None, output_dir: str = N
     """
     Main extraction pipeline for a single instrument PDF packet.
     Supports incremental caching, parallel processing, and selective filtering.
+    Returns a processing summary, or None when no arrangements match.
     """
     t_start = time.time()
     pdf_path = str(Path(pdf_path).resolve())
@@ -775,7 +784,7 @@ def process_packet(pdf_path: str, manifest_path: str = None, output_dir: str = N
 
     if not catalog:
         print(f"[{instrument_name}] No arrangements matched filtering criteria (out of {raw_catalog_count}).")
-        return
+        return None
 
     # Worker count
     if jobs is None or jobs <= 0:
@@ -927,13 +936,14 @@ def auto_catalog_pdf(pdf_path: str, output_manifest_path: str = None) -> list[di
     catalog = []
     chart_num = 1
 
-    has_vision = False
     try:
         import Vision
         from Cocoa import NSData
-        has_vision = True
     except ImportError:
-        pass
+        # Apple Vision is optional; embedded text works without the macOS frameworks.
+        has_vision = False
+    else:
+        has_vision = True
 
     print(f"Auto-cataloging '{Path(pdf_path).name}' ({total_pages} pages, OCR: {'Apple Vision' if has_vision else 'Embedded text'})...")
 
